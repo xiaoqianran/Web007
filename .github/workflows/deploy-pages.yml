@@ -1,4 +1,4 @@
-# Deploy Rift Swarm (static SPA) to GitHub Pages.
+# Deploy 星尘回路 (static SPA) to GitHub Pages.
 name: Deploy to GitHub Pages
 
 on:

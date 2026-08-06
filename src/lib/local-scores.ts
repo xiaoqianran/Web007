@@ -28,7 +28,7 @@ export function writeLocalScore(entry: {
 }): LeaderboardEntry {
   const next: LeaderboardEntry = {
     id: Date.now(),
-    playerName: entry.playerName.slice(0, 24) || "Pilot",
+    playerName: entry.playerName.slice(0, 24) || "驾驶员",
     score: entry.score,
     wave: entry.wave,
     kills: entry.kills,

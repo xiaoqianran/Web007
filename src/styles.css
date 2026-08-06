@@ -1,25 +1,41 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 
+/*
+ * 星尘回路 — Catppuccin Mocha
+ * https://github.com/catppuccin/catppuccin
+ */
 @theme {
-  --color-bg: #0a0a0b;
-  --color-surface: #121214;
-  --color-elevated: #1a1a1e;
-  --color-fg: #f4f4f5;
-  --color-muted: #a1a1aa;
-  --color-subtle: #71717a;
-  --color-border: #27272a;
-  --color-accent: #c8ccd4;
-  --color-accent-fg: #0a0a0b;
-  --color-danger: #f87171;
-  --color-success: #4ade80;
-  --color-warn: #fbbf24;
-  --font-sans: "Segoe UI", system-ui, -apple-system, sans-serif;
+  /* Surfaces */
+  --color-bg: #11111b; /* crust */
+  --color-surface: #1e1e2e; /* base */
+  --color-elevated: #313244; /* surface0 */
+  --color-fg: #cdd6f4; /* text */
+  --color-muted: #a6adc8; /* subtext0 */
+  --color-subtle: #6c7086; /* overlay0 */
+  --color-border: #45475a; /* surface1 */
+
+  /* Accents (Catppuccin) */
+  --color-accent: #cba6f7; /* mauve — primary actions */
+  --color-accent-fg: #11111b;
+  --color-danger: #f38ba8; /* red */
+  --color-success: #a6e3a1; /* green */
+  --color-warn: #f9e2af; /* yellow */
+  --color-glow: #89dceb; /* sky */
+  --color-teal: #94e2d5;
+  --color-blue: #89b4fa;
+  --color-sapphire: #74c7ec;
+  --color-peach: #fab387;
+  --color-lavender: #b4befe;
+  --color-pink: #f5c2e7;
+
+  --font-sans: "Segoe UI", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
   --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   --radius-sm: 0.5rem;
   --radius-md: 0.75rem;
   --radius-lg: 1rem;
   --radius-xl: 1.5rem;
+  --shadow-panel: 0 18px 50px rgba(17, 17, 27, 0.55);
 }
 
 @layer base {
@@ -55,7 +71,39 @@
   }
 
   ::selection {
-    background: color-mix(in oklab, var(--color-accent) 35%, transparent);
+    background: color-mix(in oklab, var(--color-accent) 40%, transparent);
+    color: var(--color-fg);
+  }
+
+  /* Range inputs match Catppuccin mauve */
+  input[type="range"] {
+    accent-color: var(--color-accent);
+  }
+}
+
+@layer utilities {
+  .panel-glow {
+    box-shadow:
+      var(--shadow-panel),
+      0 0 0 1px color-mix(in oklab, var(--color-lavender) 18%, transparent),
+      0 0 40px color-mix(in oklab, var(--color-accent) 10%, transparent);
+  }
+  .text-glow {
+    text-shadow: 0 0 28px color-mix(in oklab, var(--color-lavender) 50%, transparent);
+  }
+  .anim-in {
+    animation: panel-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+}
+
+@keyframes panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
   }
 }
 
@@ -66,5 +114,8 @@
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+  }
+  .anim-in {
+    animation: none;
   }
 }

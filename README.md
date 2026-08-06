@@ -1,4 +1,4 @@
-# Rift Swarm (Web007)
+# 星尘回路 · Stardust Circuit (Web007)
 
 Top-down arena survival shooter. Built with React, TanStack Start, Vite, and Tailwind.
 

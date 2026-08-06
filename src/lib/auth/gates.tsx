@@ -52,7 +52,7 @@ export function RedirectToSignIn({ to = SIGN_IN_PATH }: { to?: string }) {
 export function UserButton() {
   const user = useCurrentUser();
   if (!user) return null;
-  const label = user.displayName ?? user.primaryEmail ?? "Account";
+  const label = user.displayName ?? user.primaryEmail ?? "账号";
   return (
     <div className="flex items-center gap-2">
       {user.profileImageUrl ? (
@@ -73,7 +73,7 @@ export function UserButton() {
           onClick={() => void signOut()}
           className="cursor-pointer text-sm underline-offset-4 opacity-70 hover:underline"
         >
-          Sign out
+          退出
         </button>
       )}
     </div>

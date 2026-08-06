@@ -17,3 +17,5 @@ screenshots
 AGENTS.md
 artifacts
 .node_modules.lock
+
+.codegraph
