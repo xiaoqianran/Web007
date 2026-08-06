@@ -13,3 +13,7 @@ _site
 screenshots
 .DS_Store
 *.local
+.grok
+AGENTS.md
+artifacts
+.node_modules.lock
