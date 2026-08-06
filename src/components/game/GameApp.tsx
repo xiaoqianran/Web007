@@ -18,7 +18,15 @@ import {
 } from "lucide-react";
 import { RiftEngine, type Snapshot, type EngineStartMods } from "@/game/engine";
 import { gameAudio } from "@/game/audio";
-import { ACHIEVEMENTS, SHOP_ITEMS, TIPS, dailySeed } from "@/game/content";
+import {
+  ACHIEVEMENTS,
+  SHOP_ITEMS,
+  TIPS,
+  CODEX,
+  DIFFICULTIES,
+  dailySeed,
+  type DifficultyId,
+} from "@/game/content";
 import {
   applyRunToMeta,
   buyShopItem,
@@ -27,6 +35,8 @@ import {
   saveMeta,
   shopLevel,
   unlockAchievement,
+  doPrestige,
+  codexProgress,
   type MetaState,
 } from "@/game/meta";
 import {
@@ -97,7 +107,10 @@ const emptySnap: Snapshot = {
   distinctUpgrades: 0,
   perfectWave: true,
   minimap: [],
-  stats: { dmgDealt: 0, dmgTaken: 0, crits: 0, bossesKilled: 0, pickups: 0 },
+  stats: { dmgDealt: 0, dmgTaken: 0, crits: 0, bossesKilled: 0, pickups: 0, minibossesKilled: 0, dashes: 0, chains: 0 },
+  difficulty: "normal",
+  codexSeen: [],
+  buildSummary: [],
 };
 
 const UPGRADE_LABELS: Record<string, string> = {
@@ -106,6 +119,9 @@ const UPGRADE_LABELS: Record<string, string> = {
   range: "远航", armor: "镀层", crit: "暴击", lifesteal: "虹吸",
   orbit: "环轨", freeze: "冷凝", ricochet: "弹射", overclock: "过载",
   shield: "屏障", dash: "瞬移", xpboost: "解析", greed: "星屑",
+  homing: "寻迹", explode: "裂变", chain: "电弧", thorns: "棘刺",
+  timeslow: "时域", drone: "无人机", vampnova: "新星", radar: "雷达",
+  emergency: "紧急", beacon: "信标",
 };
 
 type StickSide = "left" | "right";
@@ -223,7 +239,11 @@ export function GameApp() {
   const [meta, setMeta] = useState<MetaState>({
     dust: 0, totalKills: 0, totalRuns: 0, bestScore: 0, bestWave: 0, bestCombo: 0,
     achievements: [], shop: {}, seenTutorial: true, dailyBest: { date: "", score: 0 },
+    codex: [], history: [], prestige: 0, prestigeDustMul: 1, preferredDifficulty: "normal", totalDashes: 0,
   });
+  const [difficulty, setDifficulty] = useState<DifficultyId>("normal");
+  const [showCodex, setShowCodex] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [tip, setTip] = useState(TIPS[0]);
   useEffect(() => {
@@ -264,14 +284,25 @@ export function GameApp() {
       tryUnlock("first_blood", s.kills >= 1);
       tryUnlock("wave_5", s.wave >= 5);
       tryUnlock("wave_10", s.wave >= 10);
+      tryUnlock("wave_15", s.wave >= 15);
+      tryUnlock("wave_20", s.wave >= 20);
       tryUnlock("combo_10", s.maxCombo >= 10 || s.combo >= 10);
       tryUnlock("combo_25", s.maxCombo >= 25 || s.combo >= 25);
+      tryUnlock("combo_40", s.maxCombo >= 40 || s.combo >= 40);
       tryUnlock("boss_kill", s.stats.bossesKilled >= 1);
+      tryUnlock("miniboss_kill", s.stats.minibossesKilled >= 1);
+      tryUnlock("boss_3", s.stats.bossesKilled >= 3);
       tryUnlock("score_5k", s.score >= 5000);
       tryUnlock("score_20k", s.score >= 20000);
+      tryUnlock("score_50k", s.score >= 50000);
       tryUnlock("level_10", s.level >= 10);
+      tryUnlock("level_15", s.level >= 15);
       tryUnlock("all_upgrades", s.distinctUpgrades >= 8);
       tryUnlock("no_damage_wave", s.wave > 1 && s.perfectWave && s.phase === "playing" && s.waveProgress < 0.05);
+      tryUnlock("hard_clear", s.difficulty === "hard" && s.wave >= 8);
+      tryUnlock("nightmare_clear", s.difficulty === "nightmare" && s.wave >= 6);
+      tryUnlock("dash_master", s.stats.dashes >= 30);
+      tryUnlock("perfect_run", s.wave >= 5 && s.stats.dmgTaken <= 0);
       if (m !== metaRef.current) persistMeta(m);
     },
     [persistMeta, showToast],
@@ -284,6 +315,7 @@ export function GameApp() {
     gameAudio.setVolume(s.volume);
     const m = loadMeta();
     setMeta(m);
+    setDifficulty(m.preferredDifficulty ?? "normal");
     if (!m.seenTutorial) setShowTutorial(true);
   }, []);
 
@@ -324,7 +356,7 @@ export function GameApp() {
           setSubmitState("idle");
           const m0 = metaRef.current;
           const dustMult = 1 + shopLevel(m0, "dust_magnet") * 0.2;
-          const dust = dustFromRun(shot.score, shot.wave, shot.kills, dustMult);
+          const dust = dustFromRun(shot.score, shot.wave, shot.kills, dustMult, m0.prestigeDustMul ?? 1);
           setPendingDust(dust);
           let m = applyRunToMeta(m0, {
             score: shot.score,
@@ -333,6 +365,11 @@ export function GameApp() {
             maxCombo: shot.maxCombo,
             dustEarned: dust,
             daily: shot.mode === "daily",
+            mode: shot.mode,
+            difficulty: shot.difficulty,
+            duration: shot.timeSurvived,
+            codexKinds: shot.codexSeen,
+            dashes: shot.stats.dashes,
           });
           if (m.totalKills >= 100) {
             const u = unlockAchievement(m, "kills_100");
@@ -340,6 +377,19 @@ export function GameApp() {
           }
           if (m.totalKills >= 500) {
             const u = unlockAchievement(m, "kills_500");
+            if (u) m = u;
+          }
+          if (m.totalKills >= 2000) {
+            const u = unlockAchievement(m, "kills_2000");
+            if (u) m = u;
+          }
+          const cp = codexProgress(m);
+          if (cp.unlocked >= Math.ceil(cp.total / 2)) {
+            const u = unlockAchievement(m, "codex_half");
+            if (u) m = u;
+          }
+          if (cp.unlocked >= cp.total) {
+            const u = unlockAchievement(m, "codex_all");
             if (u) m = u;
           }
           if (shot.mode === "daily") {
@@ -372,14 +422,19 @@ export function GameApp() {
       return {
         mode,
         seed: mode === "daily" ? dailySeed() : undefined,
+        difficulty,
         startHp: shopLevel(m, "start_hp") * 15,
         startDamageMul: 1 + shopLevel(m, "start_damage") * 0.08,
         startSpeedMul: 1 + shopLevel(m, "start_speed") * 0.05,
+        startArmor: shopLevel(m, "start_armor") * 0.04,
+        startXpMul: 1 + shopLevel(m, "xp_chip") * 0.1,
+        startDash: shopLevel(m, "dash_boot") > 0,
+        lucky: shopLevel(m, "lucky"),
         rerolls: shopLevel(m, "extra_reroll"),
         secondWind: shopLevel(m, "second_wind") > 0,
       };
     },
-    [],
+    [difficulty],
   );
 
   const startGame = (mode: "normal" | "daily" = "normal") => {
@@ -389,8 +444,8 @@ export function GameApp() {
     setShowSettings(false);
     setShowShop(false);
     setShowTutorial(false);
-    if (!meta.seenTutorial) {
-      persistMeta({ ...meta, seenTutorial: true });
+    if (!meta.seenTutorial || meta.preferredDifficulty !== difficulty) {
+      persistMeta({ ...meta, seenTutorial: true, preferredDifficulty: difficulty });
     }
     engineRef.current?.beginRun(buildMods(mode));
   };
@@ -452,6 +507,7 @@ export function GameApp() {
               <span className="rounded-md border border-border bg-surface/80 px-2 py-1 font-mono text-xs tabular-nums text-muted backdrop-blur-sm">
                 第{snap.wave}波
                 {snap.mode === "daily" ? " · 每日" : ""}
+                {snap.difficulty && snap.difficulty !== "normal" ? ` · ${DIFFICULTIES.find((d)=>d.id===snap.difficulty)?.title ?? ""}` : ""}
                 {snap.eventLabel ? ` · ${snap.eventLabel}` : ""}
               </span>
             )}
@@ -571,18 +627,41 @@ export function GameApp() {
             <ul className="mt-4 space-y-2 text-sm text-muted">
               <li className="flex gap-2"><Crosshair className="mt-0.5 size-4 shrink-0 text-accent" />WASD · 鼠标射击 · P 暂停 · Shift 冲刺</li>
               <li className="flex gap-2"><Volume2 className="mt-0.5 size-4 shrink-0 text-accent" />手机双摇杆 · 升级 1/2/3 · R 重投</li>
-              <li className="flex gap-2"><Zap className="mt-0.5 size-4 shrink-0 text-accent" />最佳 {meta.bestScore.toLocaleString()} · 波次 {meta.bestWave} · 连击 {meta.bestCombo}</li>
+              <li className="flex gap-2"><Zap className="mt-0.5 size-4 shrink-0 text-accent" />最佳 {meta.bestScore.toLocaleString()} · 波次 {meta.bestWave} · 声望 {meta.prestige}</li>
             </ul>
-            <div className="mt-6 grid grid-cols-2 gap-2 sm:grid-cols-2">
-              <button type="button" onClick={() => startGame("normal")} className="col-span-2 h-12 rounded-lg bg-accent text-sm font-semibold text-accent-fg hover:opacity-90 active:scale-[0.98] sm:col-span-1">
+            <div className="mt-4">
+              <div className="mb-2 text-xs text-subtle">难度</div>
+              <div className="flex flex-wrap gap-1.5">
+                {DIFFICULTIES.map((d) => (
+                  <button
+                    key={d.id}
+                    type="button"
+                    onClick={() => setDifficulty(d.id)}
+                    className={
+                      "rounded-full border px-2.5 py-1 text-xs font-medium " +
+                      (difficulty === d.id
+                        ? "border-accent bg-accent/20 text-accent"
+                        : "border-border bg-elevated text-muted")
+                    }
+                    title={d.desc}
+                  >
+                    {d.title}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="mt-5 grid grid-cols-2 gap-2">
+              <button type="button" onClick={() => startGame("normal")} className="col-span-2 h-12 rounded-lg bg-accent text-sm font-semibold text-accent-fg hover:opacity-90 active:scale-[0.98]">
                 进入回路
               </button>
-              <button type="button" onClick={() => startGame("daily")} className="inline-flex h-12 items-center justify-center gap-1.5 rounded-lg border border-border bg-elevated text-sm font-medium hover:bg-bg">
+              <button type="button" onClick={() => startGame("daily")} className="inline-flex h-11 items-center justify-center gap-1.5 rounded-lg border border-border bg-elevated text-sm font-medium hover:bg-bg">
                 <Calendar className="size-4" /> 每日挑战
               </button>
               <button type="button" onClick={() => { setShowBoard(true); refreshBoard(); }} className="h-11 rounded-lg border border-border bg-elevated text-sm font-medium hover:bg-bg">排行榜</button>
               <button type="button" onClick={() => setShowShop(true)} className="h-11 rounded-lg border border-border bg-elevated text-sm font-medium hover:bg-bg">星屑商店</button>
               <button type="button" onClick={() => setShowAchievements(true)} className="h-11 rounded-lg border border-border bg-elevated text-sm font-medium hover:bg-bg">成就</button>
+              <button type="button" onClick={() => setShowCodex(true)} className="h-11 rounded-lg border border-border bg-elevated text-sm font-medium hover:bg-bg">图鉴</button>
+              <button type="button" onClick={() => setShowHistory(true)} className="h-11 rounded-lg border border-border bg-elevated text-sm font-medium hover:bg-bg">航迹</button>
               <button type="button" onClick={() => setShowSettings(true)} className="h-11 rounded-lg border border-border bg-elevated text-sm font-medium hover:bg-bg">设置</button>
             </div>
             <SignedOut>
@@ -660,7 +739,9 @@ export function GameApp() {
       {phase === "dead" && lastRun && (
         <div className="absolute inset-0 z-30 flex items-center justify-center bg-bg/60 p-4 backdrop-blur-[2px]">
           <div className="anim-in panel-glow max-h-[92dvh] w-full max-w-md overflow-y-auto rounded-xl border border-border bg-surface p-6 sm:p-8">
-            <p className="text-xs tracking-[0.18em] text-danger">信号中断{lastRun.mode === "daily" ? " · 每日" : ""}</p>
+            <p className="text-xs tracking-[0.18em] text-danger">
+              信号中断{lastRun.mode === "daily" ? " · 每日" : ""} · {DIFFICULTIES.find((d) => d.id === lastRun.difficulty)?.title ?? "标准"}
+            </p>
             <h2 className="mt-2 text-2xl font-semibold">本局结束</h2>
             <p className="mt-1 text-sm text-accent">+{pendingDust} 星屑已入账</p>
             <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -856,7 +937,81 @@ export function GameApp() {
         </div>
       )}
 
-      {/* TUTORIAL */}
+      
+      {/* CODEX */}
+      {showCodex && (
+        <div className="absolute inset-0 z-50 flex items-end justify-center bg-bg/55 p-3 sm:items-center">
+          <button type="button" className="absolute inset-0" aria-label="关闭" onClick={() => setShowCodex(false)} />
+          <div className="anim-in panel-glow relative max-h-[85dvh] w-full max-w-md overflow-y-auto rounded-xl border border-border bg-surface p-5 sm:p-6">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="text-lg font-semibold">异常图鉴</h2>
+                <p className="text-xs text-subtle">{codexProgress(meta).unlocked}/{codexProgress(meta).total} 已解析</p>
+              </div>
+              <button type="button" onClick={() => setShowCodex(false)} className="h-10 rounded-lg border border-border bg-elevated px-3 text-sm">关闭</button>
+            </div>
+            <ul className="mt-4 space-y-2">
+              {CODEX.map((c) => {
+                const unlocked = meta.codex.includes(c.kind);
+                return (
+                  <li key={c.kind} className={"rounded-lg border px-3 py-2.5 " + (unlocked ? "border-border bg-elevated/60" : "border-border/50 bg-bg/40 opacity-60")}>
+                    <div className="text-sm font-medium">{unlocked ? c.name : "??? 未解析"}</div>
+                    <p className="text-xs text-muted">{unlocked ? c.blurb : "击杀后解锁条目"}</p>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        </div>
+      )}
+
+      {/* HISTORY */}
+      {showHistory && (
+        <div className="absolute inset-0 z-50 flex items-end justify-center bg-bg/55 p-3 sm:items-center">
+          <button type="button" className="absolute inset-0" aria-label="关闭" onClick={() => setShowHistory(false)} />
+          <div className="anim-in panel-glow relative max-h-[85dvh] w-full max-w-md overflow-y-auto rounded-xl border border-border bg-surface p-5 sm:p-6">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="text-lg font-semibold">航迹记录</h2>
+                <p className="text-xs text-subtle">近 20 局 · 声望 {meta.prestige} · 倍率 ×{(meta.prestigeDustMul ?? 1).toFixed(2)}</p>
+              </div>
+              <button type="button" onClick={() => setShowHistory(false)} className="h-10 rounded-lg border border-border bg-elevated px-3 text-sm">关闭</button>
+            </div>
+            <button
+              type="button"
+              className="mt-3 h-10 w-full rounded-lg border border-border bg-elevated text-sm font-medium hover:bg-bg"
+              onClick={() => {
+                const next = doPrestige(meta);
+                if (!next) {
+                  showToast("需更高波次才能声望重置");
+                  return;
+                }
+                persistMeta(next);
+                const ach = unlockAchievement(next, "prestige_1");
+                if (ach) persistMeta(ach);
+                showToast("声望重置完成");
+              }}
+            >
+              声望重置（清空商店等级，永久星屑加成）
+            </button>
+            <ul className="mt-4 space-y-2">
+              {meta.history.length === 0 ? (
+                <li className="rounded-lg border border-dashed border-border px-3 py-8 text-center text-sm text-muted">暂无记录</li>
+              ) : meta.history.map((h, i) => (
+                <li key={h.at + String(i)} className="rounded-lg border border-border bg-elevated/50 px-3 py-2 text-sm">
+                  <div className="flex justify-between gap-2">
+                    <span className="font-mono font-semibold tabular-nums">{h.score.toLocaleString()}</span>
+                    <span className="text-xs text-subtle">第{h.wave}波 · {h.difficulty}</span>
+                  </div>
+                  <div className="text-xs text-muted">击杀 {h.kills} · 连击 {h.maxCombo} · {h.mode}</div>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      )}
+
+{/* TUTORIAL */}
       {showTutorial && phase === "menu" && (
         <div className="absolute inset-0 z-[60] flex items-center justify-center bg-bg/70 p-4">
           <div className="anim-in panel-glow w-full max-w-sm rounded-xl border border-border bg-surface p-6">
@@ -883,8 +1038,15 @@ export function GameApp() {
       )}
 
       {phase === "playing" && (
-        <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex items-end justify-between gap-4 p-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:hidden">
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex items-end justify-between gap-3 p-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:hidden">
           <VirtualStick side="left" onChange={(v) => engineRef.current?.setTouchMove(v)} />
+          <button
+            type="button"
+            className="pointer-events-auto mb-6 inline-flex size-14 items-center justify-center rounded-full border border-accent/40 bg-elevated/90 text-xs font-semibold text-accent backdrop-blur-sm"
+            onClick={() => engineRef.current?.dash()}
+          >
+            冲刺
+          </button>
           <VirtualStick side="right" onChange={(v) => engineRef.current?.setTouchAim(v)} />
         </div>
       )}

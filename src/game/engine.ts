@@ -4,9 +4,11 @@ import { gameAudio } from "./audio";
 import {
   UPGRADES,
   UPGRADE_MAP,
+  DIFFICULTIES,
   type UpgradeId,
   type EnemyKind,
   type WaveEventId,
+  type DifficultyId,
   WAVE_EVENT_LABEL,
   waveEventFor,
   mulberry32,
@@ -29,10 +31,15 @@ export type EngineStartMods = {
   startHp?: number;
   startDamageMul?: number;
   startSpeedMul?: number;
+  startArmor?: number;
+  startXpMul?: number;
+  startDash?: boolean;
+  lucky?: number;
   rerolls?: number;
   secondWind?: boolean;
   mode?: RunMode;
   seed?: number;
+  difficulty?: DifficultyId;
 };
 
 export type Snapshot = {
@@ -68,7 +75,13 @@ export type Snapshot = {
     crits: number;
     bossesKilled: number;
     pickups: number;
+    minibossesKilled: number;
+    dashes: number;
+    chains: number;
   };
+  difficulty: DifficultyId;
+  codexSeen: EnemyKind[];
+  buildSummary: string[];
 };
 
 export type EngineCallbacks = {
@@ -90,6 +103,7 @@ type Bullet = {
   life: number; r: number; dmg: number;
   fromPlayer: boolean; pierce: number; ricochet: number;
   freeze: number; trail: number; active: boolean; crit: boolean;
+  homing: number;
 };
 
 type Enemy = {
@@ -127,6 +141,17 @@ type PlayerStats = {
   overclock: number; shieldCd: number; shieldMax: number;
   dashCd: number; dashCharges: number; xpMul: number; scoreMul: number;
   orbiters: number;
+  homing: number;
+  explode: number;
+  chain: number;
+  thorns: number;
+  timeslow: number;
+  drones: number;
+  vampNovaCd: number;
+  vampNovaMax: number;
+  radar: boolean;
+  emergencyLeft: number;
+  beacon: number;
 };
 
 const ARENA = 2400;
@@ -172,6 +197,17 @@ function basePlayer(): PlayerStats {
     overclock: 0, shieldCd: 0, shieldMax: 0,
     dashCd: 0, dashCharges: 0, xpMul: 1, scoreMul: 1,
     orbiters: 0,
+    homing: 0,
+    explode: 0,
+    chain: 0,
+    thorns: 0,
+    timeslow: 0,
+    drones: 0,
+    vampNovaCd: 0,
+    vampNovaMax: 0,
+    radar: false,
+    emergencyLeft: 0,
+    beacon: 0,
   };
 }
 
@@ -233,13 +269,24 @@ export class RiftEngine {
   private mode: RunMode = "normal";
   private rng: () => number = Math.random;
 
-  private stats = { dmgDealt: 0, dmgTaken: 0, crits: 0, bossesKilled: 0, pickups: 0 };
+  private stats = { dmgDealt: 0, dmgTaken: 0, crits: 0, bossesKilled: 0, pickups: 0, minibossesKilled: 0, dashes: 0, chains: 0 };
   private dpr = 1;
   private viewW = 0;
   private viewH = 0;
   private emitAcc = 0;
   private starField: { x: number; y: number; z: number; s: number }[] = [];
   private meteors: { x: number; y: number; vx: number; vy: number; life: number }[] = [];
+  private mines: { x: number; y: number; life: number; r: number }[] = [];
+  private drones: { angle: number; dist: number; shootCd: number }[] = [];
+  private difficulty: DifficultyId = "normal";
+  private diffMul = DIFFICULTIES[0];
+  private lucky = 0;
+  private codexSeen = new Set<EnemyKind>();
+  private dashCount = 0;
+  private chains = 0;
+  private minibossesKilled = 0;
+  private minibossWave = 0;
+
 
   constructor(canvas: HTMLCanvasElement, cbs: EngineCallbacks = {}, opts: EngineOptions = {}) {
     this.canvas = canvas;
@@ -300,6 +347,9 @@ export class RiftEngine {
   beginRun(mods: EngineStartMods = {}) {
     gameAudio.unlock();
     this.mode = mods.mode ?? "normal";
+    this.difficulty = mods.difficulty ?? "normal";
+    this.diffMul = DIFFICULTIES.find((d) => d.id === this.difficulty) ?? DIFFICULTIES[0];
+    this.lucky = mods.lucky ?? 0;
     const seed = mods.seed ?? (this.mode === "daily" ? dailySeed() : (Date.now() & 0xfffffff));
     this.rng = mulberry32(seed);
     this.phase = "playing";
@@ -310,8 +360,21 @@ export class RiftEngine {
     }
     if (mods.startDamageMul) this.player.damage *= mods.startDamageMul;
     if (mods.startSpeedMul) this.player.speed *= mods.startSpeedMul;
+    if (mods.startArmor) this.player.armor = Math.min(0.4, (mods.startArmor ?? 0));
+    if (mods.startXpMul) this.player.xpMul *= mods.startXpMul;
+    if (mods.startDash) {
+      this.player.dashCharges = Math.max(1, this.player.dashCharges);
+      this.stacks.dash = Math.max(1, this.stackOf("dash"));
+    }
     this.rerollsLeft = mods.rerolls ?? 0;
     this.secondWindAvailable = !!mods.secondWind;
+    this.codexSeen = new Set();
+    this.dashCount = 0;
+    this.chains = 0;
+    this.minibossesKilled = 0;
+    this.minibossWave = 0;
+    this.mines = [];
+    this.drones = [];
     this.usedSecondWind = false;
     this.stacks = {};
     this.upgradeChoices = null;
@@ -340,7 +403,7 @@ export class RiftEngine {
     this.event = null;
     this.eventTimer = 0;
     this.perfectWave = true;
-    this.stats = { dmgDealt: 0, dmgTaken: 0, crits: 0, bossesKilled: 0, pickups: 0 };
+    this.stats = { dmgDealt: 0, dmgTaken: 0, crits: 0, bossesKilled: 0, pickups: 0, minibossesKilled: 0, dashes: 0, chains: 0 };
     this.cam.x = 0;
     this.cam.y = 0;
     this.emit();
@@ -444,7 +507,15 @@ export class RiftEngine {
       distinctUpgrades: Object.keys(this.stacks).length,
       perfectWave: this.perfectWave,
       minimap,
-      stats: { ...this.stats },
+      stats: {
+        ...this.stats,
+        minibossesKilled: this.minibossesKilled,
+        dashes: this.dashCount,
+        chains: this.chains,
+      },
+      difficulty: this.difficulty,
+      codexSeen: [...this.codexSeen],
+      buildSummary: Object.entries(this.stacks).map(([k, v]) => `${k}:${v}`),
     };
   }
 
@@ -511,6 +582,8 @@ export class RiftEngine {
     this.touchAim = v;
     this.fireHeld = !!v && len(v.x, v.y) > 0.25;
   }
+  dash() { this.tryDash(); }
+
 
   private bind() {
     window.addEventListener("keydown", this.onKeyDown);
@@ -579,6 +652,23 @@ export class RiftEngine {
       case "dash": p.dashCharges = n; break;
       case "xpboost": p.xpMul = 1 + n * 0.2; break;
       case "greed": p.scoreMul = 1 + n * 0.15; break;
+      case "homing": p.homing = 0.04 + n * 0.035; break;
+      case "explode": p.explode = n; break;
+      case "chain": p.chain = n; break;
+      case "thorns": p.thorns = n * 12; break;
+      case "timeslow": p.timeslow = n * 0.08; break;
+      case "drone":
+        p.drones = n;
+        while (this.drones.length < n) this.drones.push({ angle: this.drones.length * 2.2, dist: 70, shootCd: 0.4 });
+        this.drones.length = n;
+        break;
+      case "vampnova":
+        p.vampNovaMax = Math.max(4, 10 - n);
+        if (p.vampNovaCd <= 0) p.vampNovaCd = p.vampNovaMax;
+        break;
+      case "radar": p.radar = true; break;
+      case "emergency": p.emergencyLeft = n; break;
+      case "beacon": p.beacon = n; break;
     }
   }
 
@@ -588,7 +678,11 @@ export class RiftEngine {
     // weighted
     const bag: UpgradeId[] = [];
     for (const u of pool) {
-      for (let i = 0; i < u.weight; i++) bag.push(u.id);
+      let w = u.weight;
+      if (this.lucky > 0 && (u.id === "chain" || u.id === "homing" || u.id === "explode" || u.id === "drone" || u.id === "orbit")) {
+        w += this.lucky * 3;
+      }
+      for (let i = 0; i < w; i++) bag.push(u.id);
     }
     const picked: UpgradeId[] = [];
     while (picked.length < 3 && bag.length) {
@@ -635,8 +729,10 @@ export class RiftEngine {
     const dist = 110 + this.player.dashCharges * 20;
     this.player.x = clamp(this.player.x + d.x * dist, -HALF + this.player.r, HALF - this.player.r);
     this.player.y = clamp(this.player.y + d.y * dist, -HALF + this.player.r, HALF - this.player.r);
-    this.player.dashCd = 1.6 / this.player.dashCharges;
+    this.player.dashCd = 1.6 / Math.max(1, this.player.dashCharges);
     this.player.invuln = Math.max(this.player.invuln, 0.25);
+    this.dashCount += 1;
+    this.stats.dashes = this.dashCount;
     this.burst(this.player.x, this.player.y, "#b4befe", 10);
     gameAudio.dash();
   }
@@ -698,7 +794,18 @@ export class RiftEngine {
           if (ev === "meteors") this.spawnMeteorWave();
           if (ev === "elite_raid") for (let i = 0; i < 3; i++) this.spawnEnemy(true);
           if (ev === "swarm") for (let i = 0; i < 8; i++) this.spawnEnemy(false, "drone");
+          if (ev === "goldrush") {
+            for (let i = 0; i < 5; i++) {
+              const a = this.rng() * Math.PI * 2;
+              this.spawnPickup(this.player.x + Math.cos(a) * 120, this.player.y + Math.sin(a) * 120, "dust");
+            }
+          }
         }
+      }
+      // miniboss every 3 waves (not boss waves)
+      if (this.wave % 3 === 0 && this.wave % 5 !== 0 && this.minibossWave !== this.wave) {
+        this.spawnMiniboss();
+        this.minibossWave = this.wave;
       }
     }
 
@@ -709,6 +816,7 @@ export class RiftEngine {
     this.updateBullets(dt);
     this.updatePickups(dt);
     this.updateMeteors(dt);
+    this.updateMines(dt);
     this.updatePresentation(dt);
     this.collide();
 
@@ -762,15 +870,69 @@ export class RiftEngine {
     if (this.touchMove) { mx += this.touchMove.x; my += this.touchMove.y; }
     const mlen = len(mx, my);
     if (mlen > 1) { mx /= mlen; my /= mlen; }
-    const eclipseSlow = this.event === "eclipse" ? 0.82 : 1;
-    this.player.x += mx * this.player.speed * eclipseSlow * dt;
-    this.player.y += my * this.player.speed * eclipseSlow * dt;
+    let moveMul = 1;
+    if (this.event === "eclipse") moveMul *= 0.82;
+    if (this.event === "gravity") moveMul *= 0.88;
+    if (this.event === "blackout") moveMul *= 0.95;
+    this.player.x += mx * this.player.speed * moveMul * dt;
+    this.player.y += my * this.player.speed * moveMul * dt;
     this.player.x = clamp(this.player.x, -HALF + this.player.r, HALF - this.player.r);
     this.player.y = clamp(this.player.y, -HALF + this.player.r, HALF - this.player.r);
     if (this.player.invuln > 0) this.player.invuln -= dt;
     if (this.player.fireCd > 0) this.player.fireCd -= dt;
     if (this.player.regen > 0 && this.player.hp < this.player.maxHp) {
       this.player.hp = Math.min(this.player.maxHp, this.player.hp + this.player.regen * dt);
+    }
+    if (this.player.vampNovaMax > 0) {
+      this.player.vampNovaCd -= dt;
+      if (this.player.vampNovaCd <= 0) {
+        this.player.vampNovaCd = this.player.vampNovaMax;
+        let healed = 0;
+        for (const e of this.enemies) {
+          if (!e.active) continue;
+          if (dist2(e.x, e.y, this.player.x, this.player.y) < 160 * 160) {
+            this.damageEnemy(e, 8 + this.player.level, false);
+            healed += 2;
+          }
+        }
+        if (healed > 0) {
+          this.player.hp = Math.min(this.player.maxHp, this.player.hp + healed);
+          this.burst(this.player.x, this.player.y, "#f5c2e7", 12);
+        }
+      }
+    }
+    if (this.player.emergencyLeft > 0 && this.player.hp / this.player.maxHp < 0.2) {
+      const n = this.player.emergencyLeft;
+      this.player.emergencyLeft = 0;
+      this.player.hp = Math.min(this.player.maxHp, this.player.hp + this.player.maxHp * (0.25 + n * 0.1));
+      this.player.invuln = Math.max(this.player.invuln, 1);
+      this.pushFloat(this.player.x, this.player.y - 40, "紧急协议", "#a6e3a1");
+      gameAudio.shield();
+    }
+    // drones
+    for (const d of this.drones) {
+      d.angle += dt * 1.6;
+      d.shootCd -= dt;
+      if (d.shootCd <= 0) {
+        d.shootCd = 0.55;
+        const dx = this.player.x + Math.cos(d.angle) * d.dist;
+        const dy = this.player.y + Math.sin(d.angle) * d.dist;
+        let target: Enemy | null = null;
+        let best = 1e12;
+        for (const e of this.enemies) {
+          if (!e.active) continue;
+          const dd = dist2(dx, dy, e.x, e.y);
+          if (dd < best && dd < 420 * 420) { best = dd; target = e; }
+        }
+        if (target) {
+          const dir = norm(target.x - dx, target.y - dy);
+          const b = this.allocBullet();
+          b.x = dx; b.y = dy; b.vx = dir.x * 520; b.vy = dir.y * 520;
+          b.life = 0.8; b.r = 3; b.dmg = this.player.damage * 0.45;
+          b.fromPlayer = true; b.pierce = 0; b.ricochet = 0; b.freeze = 0;
+          b.trail = 0; b.crit = false; b.homing = 0; b.active = true;
+        }
+      }
     }
     const wantFire = this.fireHeld || this.pointer.down || this.keys.has("Space");
     if (wantFire && this.player.fireCd <= 0) {
@@ -808,7 +970,7 @@ export class RiftEngine {
     if (this.bullets.length < MAX_BULLETS) {
       const b: Bullet = {
         x: 0, y: 0, vx: 0, vy: 0, life: 0, r: 4, dmg: 0,
-        fromPlayer: true, pierce: 0, ricochet: 0, freeze: 0, trail: 0, active: false, crit: false,
+        fromPlayer: true, pierce: 0, ricochet: 0, freeze: 0, trail: 0, active: false, crit: false, homing: 0,
       };
       this.bullets.push(b);
       return b;
@@ -842,6 +1004,7 @@ export class RiftEngine {
       b.freeze = this.player.freeze;
       b.trail = 0;
       b.crit = crit;
+      b.homing = this.player.homing;
       b.active = true;
       if (crit) this.stats.crits += 1;
     }
@@ -852,7 +1015,7 @@ export class RiftEngine {
 
   private updateSpawns(dt: number) {
     const bossAlive = this.enemies.some((e) => e.active && e.kind === "boss");
-    this.spawnTimer -= dt * (this.event === "swarm" ? 1.6 : this.event === "calm" ? 0.55 : 1);
+    this.spawnTimer -= dt * this.diffMul.spawn * (this.event === "swarm" ? 1.6 : this.event === "calm" ? 0.55 : this.event === "goldrush" ? 1.1 : 1);
     if (this.spawnTimer > 0) return;
     const cap = Math.min(75, 10 + this.wave * 2.4);
     const activeCount = this.enemies.filter((e) => e.active).length;
@@ -895,14 +1058,17 @@ export class RiftEngine {
     const roll = this.rng();
     let kind: EnemyKind = "drone";
     if (forceKind) kind = forceKind;
-    else if (this.wave >= 6 && roll > 0.9) kind = "splitter";
-    else if (this.wave >= 5 && roll > 0.82) kind = "spitter";
-    else if (this.wave >= 4 && roll > 0.72) kind = "orb";
-    else if (this.wave >= 3 && roll > 0.6) kind = "brute";
-    else if (this.wave >= 2 && roll > 0.42) kind = "dart";
+    else if (this.wave >= 8 && roll > 0.93) kind = "healer";
+    else if (this.wave >= 7 && roll > 0.88) kind = "miner";
+    else if (this.wave >= 6 && roll > 0.84) kind = "phantom";
+    else if (this.wave >= 6 && roll > 0.78) kind = "splitter";
+    else if (this.wave >= 5 && roll > 0.7) kind = "spitter";
+    else if (this.wave >= 4 && roll > 0.62) kind = "orb";
+    else if (this.wave >= 3 && roll > 0.52) kind = "brute";
+    else if (this.wave >= 2 && roll > 0.38) kind = "dart";
 
     const elite = forceElite || (this.wave >= 4 && this.rng() < 0.08);
-    const scale = (1 + (this.wave - 1) * 0.07) * (elite ? 1.8 : 1);
+    const scale = (1 + (this.wave - 1) * 0.07) * (elite ? 1.8 : 1) * this.diffMul.enemyHp;
     const e = this.allocEnemy();
     e.x = x; e.y = y; e.vx = 0; e.vy = 0;
     e.flash = 0; e.shootCd = 0.8 + this.rng(); e.slow = 0;
@@ -923,11 +1089,25 @@ export class RiftEngine {
     } else if (kind === "splitter") {
       e.r = 18; e.hp = 36 * scale; e.maxHp = e.hp;
       e.speed = 120 + this.wave * 2; e.sep = 30;
+    } else if (kind === "phantom") {
+      e.r = 13; e.hp = 22 * scale; e.maxHp = e.hp;
+      e.speed = (150 + this.wave * 4) * this.diffMul.enemySpeed; e.sep = 24;
+    } else if (kind === "miner") {
+      e.r = 15; e.hp = 28 * scale; e.maxHp = e.hp;
+      e.speed = (100 + this.wave * 2) * this.diffMul.enemySpeed; e.sep = 32;
+    } else if (kind === "healer") {
+      e.r = 14; e.hp = 32 * scale; e.maxHp = e.hp;
+      e.speed = (90 + this.wave * 2) * this.diffMul.enemySpeed; e.sep = 36;
     } else {
       e.r = 14; e.hp = 18 * scale; e.maxHp = e.hp;
-      e.speed = 135 + this.wave * 3.2; e.sep = 26;
+      e.speed = (135 + this.wave * 3.2) * this.diffMul.enemySpeed; e.sep = 26;
     }
-    if (elite) e.kind = kind; // keep kind, elite flag marks
+    // apply speed mul for earlier kinds too
+    if (kind === "brute" || kind === "dart" || kind === "orb" || kind === "spitter" || kind === "splitter") {
+      e.speed *= this.diffMul.enemySpeed;
+    }
+    this.codexSeen.add(kind);
+    if (elite) this.codexSeen.add("elite");
   }
 
   private spawnBoss() {
@@ -939,8 +1119,25 @@ export class RiftEngine {
     e.speed = 68 + this.wave; e.kind = "boss";
     e.flash = 0; e.sep = 60; e.shootCd = 1.1; e.slow = 0;
     e.active = true; e.elite = false;
+    e.hp *= this.diffMul.enemyHp; e.maxHp = e.hp;
+    e.speed *= this.diffMul.enemySpeed;
+    this.codexSeen.add("boss");
     this.pushFloat(this.player.x, this.player.y - 70, "核心体出现", "#f9e2af");
     this.flash = 0.5; this.addTrauma(0.5); gameAudio.boss();
+  }
+
+  private spawnMiniboss() {
+    const { x, y } = this.edgePos();
+    const e = this.allocEnemy();
+    const scale = (1 + this.wave * 0.1) * this.diffMul.enemyHp;
+    e.x = x; e.y = y; e.vx = 0; e.vy = 0;
+    e.r = 30; e.hp = 180 * scale; e.maxHp = e.hp;
+    e.speed = (95 + this.wave) * this.diffMul.enemySpeed;
+    e.kind = "miniboss"; e.flash = 0; e.sep = 48; e.shootCd = 1; e.slow = 0;
+    e.active = true; e.elite = true;
+    this.codexSeen.add("miniboss");
+    this.pushFloat(this.player.x, this.player.y - 60, "节点守卫", "#cba6f7");
+    gameAudio.event();
   }
 
   private spawnMeteorWave() {
@@ -962,6 +1159,19 @@ export class RiftEngine {
     }
   }
 
+  private updateMines(dt: number) {
+    for (let i = this.mines.length - 1; i >= 0; i--) {
+      const m = this.mines[i];
+      m.life -= dt;
+      if (m.life <= 0) { this.mines.splice(i, 1); continue; }
+      if (this.player.invuln <= 0 && dist2(m.x, m.y, this.player.x, this.player.y) < (m.r + this.player.r) ** 2) {
+        this.hurtPlayer(12 * this.diffMul.playerDmgTaken);
+        this.burst(m.x, m.y, "#fab387", 10);
+        this.mines.splice(i, 1);
+      }
+    }
+  }
+
   private updateMeteors(dt: number) {
     for (let i = this.meteors.length - 1; i >= 0; i--) {
       const m = this.meteors[i];
@@ -980,7 +1190,10 @@ export class RiftEngine {
       if (!e.active) continue;
       if (e.flash > 0) e.flash -= dt;
       if (e.slow > 0) e.slow -= dt;
-      const slowMul = e.slow > 0 ? 0.55 : 1;
+      let slowMul = e.slow > 0 ? 0.55 : 1;
+      if (this.player.timeslow > 0 && dist2(e.x, e.y, this.player.x, this.player.y) < 200 * 200) {
+        slowMul *= 1 - this.player.timeslow;
+      }
 
       if (e.kind === "orb" || e.kind === "spitter") {
         const toP = norm(this.player.x - e.x, this.player.y - e.y);
@@ -999,19 +1212,42 @@ export class RiftEngine {
             this.enemyBullet(e.x, e.y, Math.cos(a), Math.sin(a), e.kind === "spitter" ? 300 : 270, e.elite ? 11 : 8);
           }
         }
-      } else if (e.kind === "boss") {
+      } else if (e.kind === "boss" || e.kind === "miniboss") {
         const toP = norm(this.player.x - e.x, this.player.y - e.y);
         e.vx = toP.x * e.speed * slowMul;
         e.vy = toP.y * e.speed * slowMul;
         e.shootCd -= dt;
         if (e.shootCd <= 0) {
-          e.shootCd = 1.25;
-          const n = 10;
+          e.shootCd = e.kind === "boss" ? 1.25 : 1.5;
+          const n = e.kind === "boss" ? 10 : 6;
           for (let i = 0; i < n; i++) {
             const a = (i / n) * Math.PI * 2 + this.timeSurvived;
-            this.enemyBullet(e.x, e.y, Math.cos(a), Math.sin(a), 230, 11);
+            this.enemyBullet(e.x, e.y, Math.cos(a), Math.sin(a), e.kind === "boss" ? 230 : 250, e.kind === "boss" ? 11 : 9);
           }
         }
+      } else if (e.kind === "miner") {
+        const toP = norm(this.player.x - e.x, this.player.y - e.y);
+        e.vx = toP.x * e.speed * slowMul * 0.7;
+        e.vy = toP.y * e.speed * slowMul * 0.7;
+        e.shootCd -= dt;
+        if (e.shootCd <= 0) {
+          e.shootCd = 2.2;
+          this.mines.push({ x: e.x, y: e.y, life: 8, r: 16 });
+        }
+      } else if (e.kind === "healer") {
+        const toP = norm(this.player.x - e.x, this.player.y - e.y);
+        e.vx = -toP.x * e.speed * slowMul * 0.5;
+        e.vy = -toP.y * e.speed * slowMul * 0.5;
+        for (const o of this.enemies) {
+          if (!o.active || o === e) continue;
+          if (dist2(e.x, e.y, o.x, o.y) < 120 * 120) {
+            o.hp = Math.min(o.maxHp, o.hp + 8 * dt);
+          }
+        }
+      } else if (e.kind === "phantom") {
+        const toP = norm(this.player.x - e.x, this.player.y - e.y);
+        e.vx = toP.x * e.speed * slowMul;
+        e.vy = toP.y * e.speed * slowMul;
       } else {
         const toP = norm(this.player.x - e.x, this.player.y - e.y);
         let sx = toP.x, sy = toP.y;
@@ -1043,6 +1279,25 @@ export class RiftEngine {
   private updateBullets(dt: number) {
     for (const b of this.bullets) {
       if (!b.active) continue;
+      if (b.fromPlayer && b.homing > 0) {
+        let best: Enemy | null = null;
+        let bestD = 220 * 220;
+        for (const e of this.enemies) {
+          if (!e.active) continue;
+          const dd = dist2(b.x, b.y, e.x, e.y);
+          if (dd < bestD) { bestD = dd; best = e; }
+        }
+        if (best) {
+          const sp = len(b.vx, b.vy);
+          const desired = norm(best.x - b.x, best.y - b.y);
+          const cur = norm(b.vx, b.vy);
+          const mix = b.homing;
+          const nx = cur.x * (1 - mix) + desired.x * mix;
+          const ny = cur.y * (1 - mix) + desired.y * mix;
+          const n = norm(nx, ny);
+          b.vx = n.x * sp; b.vy = n.y * sp;
+        }
+      }
       b.x += b.vx * dt; b.y += b.vy * dt; b.life -= dt; b.trail += dt;
       if (b.life <= 0 || Math.abs(b.x) > HALF + 50 || Math.abs(b.y) > HALF + 50) {
         b.active = false;
@@ -1070,7 +1325,7 @@ export class RiftEngine {
           this.player.hp = Math.min(this.player.maxHp, this.player.hp + 24);
           this.pushFloat(p.x, p.y, "+生命", "#a6e3a1");
         } else if (p.kind === "xp") {
-          this.gainXp(10);
+          this.gainXp(10 + this.player.beacon * 2);
         } else if (p.kind === "dust") {
           this.score += Math.round(40 * this.player.scoreMul);
           this.pushFloat(p.x, p.y, "+星屑", "#f9e2af");
@@ -1111,11 +1366,37 @@ export class RiftEngine {
     if (this.showDamage) {
       this.pushFloat(e.x, e.y - e.r, b?.crit ? `暴击 ${Math.round(dmg)}` : `${Math.round(dmg)}`, b?.crit ? "#f5c2e7" : "#cdd6f4");
     }
+    if (fromBullet && this.player.chain > 0 && b) {
+      let left = this.player.chain;
+      let fromX = e.x, fromY = e.y;
+      const hit = new Set<Enemy>([e]);
+      while (left > 0) {
+        left -= 1;
+        let next: Enemy | null = null;
+        let best = 180 * 180;
+        for (const o of this.enemies) {
+          if (!o.active || hit.has(o)) continue;
+          const dd = dist2(fromX, fromY, o.x, o.y);
+          if (dd < best) { best = dd; next = o; }
+        }
+        if (!next) break;
+        hit.add(next);
+        next.hp -= dmg * 0.55;
+        next.flash = 0.08;
+        this.stats.dmgDealt += dmg * 0.55;
+        this.chains += 1;
+        this.stats.chains = this.chains;
+        this.spawnParticles(next.x, next.y, "#89b4fa", 3, 60);
+        fromX = next.x; fromY = next.y;
+        if (next.hp <= 0) this.killEnemy(next);
+      }
+    }
     if (e.hp <= 0) this.killEnemy(e);
   }
 
   private hurtPlayer(raw: number) {
     if (this.player.invuln > 0) return;
+    raw *= this.diffMul.playerDmgTaken;
     if (this.player.shieldMax > 0 && this.player.shieldCd <= 0) {
       this.player.shieldCd = this.player.shieldMax;
       this.player.invuln = 0.4;
@@ -1189,8 +1470,9 @@ export class RiftEngine {
     for (const e of this.enemies) {
       if (!e.active) continue;
       if (dist2(e.x, e.y, this.player.x, this.player.y) < (e.r + this.player.r - 2) ** 2) {
-        const raw = e.kind === "boss" ? 22 : e.elite ? 16 : e.kind === "brute" ? 15 : e.kind === "dart" ? 10 : 11;
+        const raw = e.kind === "boss" ? 22 : e.kind === "miniboss" ? 18 : e.elite ? 16 : e.kind === "brute" ? 15 : e.kind === "phantom" ? 14 : e.kind === "dart" ? 10 : 11;
         this.hurtPlayer(raw);
+        if (this.player.thorns > 0) this.damageEnemy(e, this.player.thorns, false);
         const d = norm(this.player.x - e.x, this.player.y - e.y);
         this.player.x += d.x * 34;
         this.player.y += d.y * 34;
@@ -1208,9 +1490,10 @@ export class RiftEngine {
     if (this.combo >= 3 && this.combo % 5 === 0) gameAudio.combo(this.combo);
 
     const base =
-      e.kind === "boss" ? 420 : e.elite ? 50 : e.kind === "brute" ? 38 : e.kind === "splitter" ? 32 :
-      e.kind === "spitter" ? 30 : e.kind === "orb" ? 26 : e.kind === "dart" ? 15 : 11;
-    const pts = Math.round((base + this.wave * 2) * this.comboMultiplier() * this.player.scoreMul);
+      e.kind === "boss" ? 420 : e.kind === "miniboss" ? 160 : e.elite ? 50 : e.kind === "brute" ? 38 : e.kind === "splitter" ? 32 :
+      e.kind === "spitter" ? 30 : e.kind === "healer" ? 34 : e.kind === "miner" ? 28 : e.kind === "phantom" ? 24 :
+      e.kind === "orb" ? 26 : e.kind === "dart" ? 15 : 11;
+    const pts = Math.round((base + this.wave * 2) * this.comboMultiplier() * this.player.scoreMul * this.diffMul.scoreMul);
     this.score += pts;
     const col = e.kind === "boss" ? "#f9e2af" : e.elite ? "#f5c2e7" : "#89dceb";
     this.burst(e.x, e.y, col, e.kind === "boss" ? 52 : 16);
@@ -1220,11 +1503,29 @@ export class RiftEngine {
       this.player.hp = Math.min(this.player.maxHp, this.player.hp + this.player.lifesteal);
     }
 
+    if (this.player.explode > 0) {
+      const er = 50 + this.player.explode * 18;
+      for (const o of this.enemies) {
+        if (!o.active || o === e) continue;
+        if (dist2(o.x, o.y, e.x, e.y) < er * er) {
+          o.hp -= 10 + this.player.explode * 8;
+          o.flash = 0.08;
+          if (o.hp <= 0) this.killEnemy(o);
+        }
+      }
+      this.burst(e.x, e.y, "#fab387", 10);
+    }
+
     if (e.kind === "boss") {
       this.stats.bossesKilled += 1;
       this.flash = 0.5; this.addTrauma(0.55);
       this.gainXp(55);
       this.pushFloat(e.x, e.y - 30, "核心体击破", "#f9e2af");
+    } else if (e.kind === "miniboss") {
+      this.minibossesKilled += 1;
+      this.stats.minibossesKilled = this.minibossesKilled;
+      this.gainXp(28);
+      this.pushFloat(e.x, e.y - 24, "节点拆除", "#cba6f7");
     } else if (e.kind === "splitter") {
       // split into two drones
       for (let i = 0; i < 2; i++) {
@@ -1380,6 +1681,13 @@ export class RiftEngine {
     }
     ctx.globalAlpha = 1;
 
+    for (const m of this.mines) {
+      ctx.fillStyle = "rgba(250, 179, 135, 0.35)";
+      ctx.beginPath(); ctx.arc(m.x, m.y, m.r, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = "#fab387"; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(m.x, m.y, m.r, 0, Math.PI * 2); ctx.stroke();
+    }
+
     for (const m of this.meteors) {
       ctx.fillStyle = "#fab387";
       ctx.shadowColor = "#fab387"; ctx.shadowBlur = 12;
@@ -1406,14 +1714,29 @@ export class RiftEngine {
         ctx.shadowBlur = 0;
         ctx.fillStyle = "#11111b";
         ctx.beginPath(); ctx.arc(e.x, e.y, e.r * 0.35, 0, Math.PI * 2); ctx.fill();
+        if (this.player.radar) {
+          ctx.strokeStyle = "#f5c2e7"; ctx.lineWidth = 2;
+          ctx.beginPath(); ctx.arc(e.x, e.y, e.r + 6, 0, Math.PI * 2); ctx.stroke();
+        }
       } else if (e.kind === "orb" || e.kind === "spitter") {
         ctx.fillStyle = flash ? "#cdd6f4" : e.kind === "spitter" ? "#f38ba8" : "#cba6f7";
         ctx.shadowColor = ctx.fillStyle as string; ctx.shadowBlur = 12;
         ctx.beginPath(); ctx.arc(e.x, e.y, e.r, 0, Math.PI * 2); ctx.fill();
         ctx.shadowBlur = 0;
-      } else if (e.kind === "brute" || e.kind === "splitter") {
-        ctx.fillStyle = flash ? "#cdd6f4" : e.kind === "splitter" ? "#94e2d5" : "#585b70";
+      } else if (e.kind === "brute" || e.kind === "splitter" || e.kind === "miner" || e.kind === "healer" || e.kind === "phantom" || e.kind === "miniboss") {
+        ctx.fillStyle = flash ? "#cdd6f4" :
+          e.kind === "splitter" ? "#94e2d5" :
+          e.kind === "miner" ? "#fab387" :
+          e.kind === "healer" ? "#a6e3a1" :
+          e.kind === "phantom" ? "rgba(180,190,254,0.45)" :
+          e.kind === "miniboss" ? "#cba6f7" : "#585b70";
+        ctx.globalAlpha = e.kind === "phantom" && dist2(e.x, e.y, this.player.x, this.player.y) < 160 * 160 ? 0.35 : 1;
         ctx.beginPath(); ctx.arc(e.x, e.y, e.r, 0, Math.PI * 2); ctx.fill();
+        ctx.globalAlpha = 1;
+        if (e.kind === "miniboss" || (this.player.radar && e.elite)) {
+          ctx.strokeStyle = "#f5c2e7"; ctx.lineWidth = 2;
+          ctx.beginPath(); ctx.arc(e.x, e.y, e.r + 4, 0, Math.PI * 2); ctx.stroke();
+        }
       } else if (e.kind === "dart") {
         ctx.fillStyle = flash ? "#cdd6f4" : "#89b4fa";
         const a = Math.atan2(e.vy, e.vx);
@@ -1445,6 +1768,13 @@ export class RiftEngine {
       ctx.shadowColor = ctx.fillStyle as string; ctx.shadowBlur = 8;
       ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2); ctx.fill();
       ctx.shadowBlur = 0;
+    }
+
+    for (const d of this.drones) {
+      const dx = this.player.x + Math.cos(d.angle) * d.dist;
+      const dy = this.player.y + Math.sin(d.angle) * d.dist;
+      ctx.fillStyle = "#89b4fa";
+      ctx.beginPath(); ctx.arc(dx, dy, 5, 0, Math.PI * 2); ctx.fill();
     }
 
     // orbiters
@@ -1496,7 +1826,7 @@ export class RiftEngine {
 
     const g = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.2, w / 2, h / 2, Math.max(w, h) * 0.72);
     g.addColorStop(0, "rgba(0,0,0,0)");
-    g.addColorStop(1, this.event === "eclipse" ? "rgba(17,17,27,0.72)" : "rgba(17,17,27,0.55)");
+    g.addColorStop(1, this.event === "eclipse" || this.event === "blackout" ? "rgba(17,17,27,0.78)" : "rgba(17,17,27,0.55)");
     ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
     if (this.flash > 0) {
       ctx.fillStyle = `rgba(203, 166, 247, ${this.flash * 0.2})`;
